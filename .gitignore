@@ -1,0 +1,16 @@
+*
+!/.gitignore
+!/README.md
+!/amazon-feeds.mjs
+!/automation-engine.mjs
+!/automation-engine.test.mjs
+!/csv.mjs
+!/keyword-book.mjs
+!/keyword-research.mjs
+!/keyword-trials.mjs
+!/monitor.mjs
+!/owner-manager.mjs
+!/Review-Shadow.mjs
+!/royalty.mjs
+!/ProductTargetReview.ps1
+!/negative-protection.test.mjs
