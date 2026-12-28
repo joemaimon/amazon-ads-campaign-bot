@@ -1,5 +1,6 @@
 const shift=(date,days)=>new Date(Date.parse(date)+days*86400000).toISOString().slice(0,10)
 const normalized=text=>String(text).trim().toLowerCase()
+const queryWords=text=>normalized(text).replace(/[^a-z0-9]+/g,' ').trim()
 
 export function validateBook(rows,state,pilot) {
   const terms=new Set(), ids=new Set()
@@ -7,7 +8,7 @@ export function validateBook(rows,state,pilot) {
     const term=normalized(row.keywordText), id=String(row.keywordId)
     if (!id || !row.keywordId || ids.has(id) || terms.has(term) || row.matchType!=='EXACT' ||
         !['ENABLED','PAUSED'].includes(row.state) || String(row.campaignId)!==state.ids.campaignId ||
-        String(row.adGroupId)!==state.ids.adGroupId || !pilot.testKeywords.includes(term) ||
+        String(row.adGroupId)!==state.ids.adGroupId || (!pilot.testKeywords.includes(term) && term!==state.searchPromotion?.term) ||
         !(Number(row.bid)>0 && Number(row.bid)<=pilot.openingBidUSD) ||
         (state.keywordBook?.[term] && state.keywordBook[term].id!==id))
       throw Error('Keyword inventory differs from approved owner test. Reconcile before editing.')
@@ -16,7 +17,7 @@ export function validateBook(rows,state,pilot) {
   return new Map(rows.map(r=>[normalized(r.keywordText),r]))
 }
 
-export async function maintainBook({pilot,targetCPA=pilot.workingTargetCPA,state,report,today,list,submit,save}) {
+export async function maintainBook({pilot,targetCPA=pilot.workingTargetCPA,state,report,today,list,listNegatives,submit,save}) {
   const desired=pilot.testKeywords
   if (!Array.isArray(desired) || !desired.length || new Set(desired).size!==desired.length ||
       !desired.includes(pilot.keyword) || desired.some(t=>normalized(t)!==t || !t)) throw Error('Invalid approved keyword roster')
@@ -58,6 +59,11 @@ export async function maintainBook({pilot,targetCPA=pilot.workingTargetCPA,state
     const failed=new Set(errors.map(e=>e.index).filter(i=>Number.isInteger(i)&&i>=0&&i<items.length))
     state.bookPending.items=items.filter((_,i)=>!failed.has(i));save()
     book=validateBook(await list(),state,pilot);state.bookVerified={count:book.size,at:new Date().toISOString()};remember();reconcile()
+    if(method==='POST' && failed.size===1 && items.length===1 && failed.has(0) &&
+        items[0].term===state.searchPromotion?.term && !book.has(items[0].term)){
+      delete state.searchPromotion
+      save()
+    }
     if(errors.length) throw Error('Amazon rejected '+errors.length+' keyword entries; see the next repair pass')
   }
   const missing=desired.filter(term=>!book.has(term))
@@ -73,7 +79,9 @@ export async function maintainBook({pilot,targetCPA=pilot.workingTargetCPA,state
     const term=normalized(row.term),live=book.get(term)
     if(!live || String(live.keywordId)!==row.id || live.state!=='ENABLED')continue
     const item={term,id:row.id,state:'ENABLED'}
-    if(row.spend>=targetCPA && row.promotedOrders===0){
+    if(term===state.searchPromotion?.term && row.spend>=state.searchPromotion.spendLimit){
+      edits.push({...item,state:'PAUSED',reason:'Promoted exact test reached its reported spend checkpoint'})
+    }else if(row.spend>=targetCPA && row.promotedOrders===0){
       edits.push({...item,state:'PAUSED',reason:'Reported spend reached $'+targetCPA.toFixed(2)+' without a reported promoted order; review after attribution'})
     }else if(row.matureOrders>=3 && row.matureSpend/row.matureOrders>targetCPA &&
         (!state.keywordBook[term].lastEdit || today>=shift(state.keywordBook[term].lastEdit,7))){
@@ -82,5 +90,26 @@ export async function maintainBook({pilot,targetCPA=pilot.workingTargetCPA,state
     }
   }
   if(edits.length)await submitAndVerify('PUT',edits)
+  const plan=research.promotion
+  const winner=plan?.candidates?.[0]
+  if (pilot.searchPromotionEnabled===true && plan?.ready===true && winner && !state.searchPromotion &&
+      p.sku===pilot.sku && p.decision?.verifiedRoom>0 && today<shift(state.startDate,6) &&
+      p.spend>=0 && p.spend+pilot.dailyBudgetUSD<=pilot.reviewSpendUSD &&
+      !state.negativeTerms?.includes(winner.term) &&
+      winner.spendLimit>0 && winner.spendLimit<=Math.min(targetCPA,pilot.dailyBudgetUSD) &&
+      winner.bid>=0.02 && winner.bid<=Math.min(pilot.openingBidUSD,pilot.newKeywordBidUSD)){
+    const term=queryWords(winner.term)
+    const existing=[...book.values()].find(row=>queryWords(row.keywordText)===term)
+    if(existing) return 'Harvest held: existing '+existing.state.toLowerCase()+' exact keyword '+existing.keywordId
+    const negatives=await listNegatives()
+    for(const row of negatives){
+      const negative=queryWords(row.keywordText)
+      if(!negative || (row.matchType==='NEGATIVE_PHRASE' ? (' '+term+' ').includes(' '+negative+' ') : term===negative))
+        return 'Harvest held: destination '+row.matchType.toLowerCase()+' keyword '+row.keywordText
+    }
+    state.searchPromotion={...winner,day:today}
+    await submitAndVerify('POST',[{term:winner.term,bid:winner.bid,state:'ENABLED',reason:'Profitable mature shopper search promoted to exact'}])
+    return 'Verified promoted exact keyword: '+winner.term
+  }
   return 'Verified '+book.size+' exact targets; '+edits.length+' performance edits'
 }

@@ -1,5 +1,5 @@
 import { readRoyalty } from './royalty.mjs'
-import { keywordResearch } from './keyword-research.mjs'
+import { keywordResearch, planSearchPromotion } from './keyword-research.mjs'
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync } from 'node:fs'
 import { basename, join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -405,7 +405,7 @@ export function pilotDecision(p, pilot, owned, api, cost, today) {
   if (owned.reportingHold) bot += ' Stale reporting triggered a hold on ' + owned.reportingHold + '.'
   if (today > end) bot += valid && check.day > end && check.state === 'PAUSED' ? ' Post-test pause observed.' : ' Post-test stop verification pending.'
   return { profit, keyword, bot, exposure: checkpointLabel + exposure + (today <= end || !spendKnown || p.through < end ? ' Later spend may still post.' : '') + budgetText + budgetExposure,
-    targetCPA, preliminaryContribution:preliminary, estimatedContribution:estimated, refundAllowance:allowance, finalReview:review }
+    targetCPA, verifiedRoom, preliminaryContribution:preliminary, estimatedContribution:estimated, refundAllowance:allowance, finalReview:review }
 }
 
 export function reconcileOwnerTargets(campaign,targets,owned,from,through) {
@@ -869,8 +869,19 @@ function run(today, auditOnly) {
     const business = apiBatch.ownerBusiness
     if (registered && owned.startDate) {
       const search = apiBatch.ownerSearch
+      const research = report.ownerPilot.keywords
       report.ownerPilot.searchComparison = search?.profile === owned.profile && search.campaignId === owned.ids.campaignId &&
         search.sku === config.ownerPilot.sku && search.from === owned.startDate && search.through < today ? search : { rows: null }
+      const offer=data.stock?.rows.find(r=>r.sku===config.ownerPilot.sku && r.asin===config.ownerPilot.asin)
+      const offerReady=offer?.sellable>0 && offer.offerActive==='yes' && offer.evidence &&
+        within(easternDay(new Date(data.stock.capturedAt)),shift(today,-config.maxStockAgeDays),today)
+      research.promotion=planSearchPromotion(report.ownerPilot,config.ownerPilot,owned,today,config.targetMaturityDays,offerReady)
+      if(owned.searchPromotion){
+        const test=owned.searchPromotion, registeredTarget=owned.keywordBook?.[test.term]
+        const delivery=research.reconciled && research.trials.find(r=>r.id===registeredTarget?.id)
+        research.promotion.test={...test,state:registeredTarget?.state??'Awaiting readback',
+          clicks:delivery?.clicks??null,reportedSpend:delivery?.spend??null,matureOrders:delivery?.matureOrders??null}
+      }
     }
     if (registered && business?.sku === config.ownerPilot.sku && business.asin === config.ownerPilot.asin)
       report.ownerPilot.business = business.windows

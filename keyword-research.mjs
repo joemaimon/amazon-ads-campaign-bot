@@ -164,7 +164,7 @@ export function keywordResearch(root, config, api, owned, today) {
   const provenSearches=new Set(productHistory.filter(row=>row.orders>0 &&
     row.products.some(product=>product.sku===pilot.sku && product.asin===pilot.asin)).map(row=>normal(row.term)))
   const brands=(pilot.protectedBrandTerms ?? []).map(normal).filter(Boolean)
-  if (search?.campaignId===owned.ids.campaignId && search.profile===owned.profile && search.sku===pilot.sku) {
+  if (search && search.campaignId===owned.ids.campaignId && search.profile===owned.profile && search.sku===pilot.sku) {
     for (const row of search.rows ?? []) {
       if (row.promotedOrders>0 || row.matureOrders>0) provenSearches.add(normal(row.term))
     }
@@ -176,6 +176,21 @@ export function keywordResearch(root, config, api, owned, today) {
           row.clicks>0 && row.promotedOrders===0) negativeExact.push(term)
     }
   }
+  const comparable=new Set([...(catalog?.listings ?? []).filter(r=>kit(normal(r.title))).map(r=>r.asin),
+    ...listingSample(root).filter(r=>r.date>=oldest && r.date<=today && kit(normal(r.seed)) && kit(normal(r.phrases))).map(r=>r.asin)])
+  comparable.delete(pilot.asin)
+  const competitorIdeas=[]
+  for(const item of terms.values()){
+    if(!kit(item.term) || pilot.testKeywords?.includes(item.term)) continue
+    const latest=new Map()
+    for(const row of item.vendorEvidence ?? []){
+      if(comparable.has(row.asin) && (!latest.has(row.asin) || latest.get(row.asin).date<row.date)) latest.set(row.asin,row)
+    }
+    const ranked=[...latest.values()].filter(r=>Number.isInteger(Number(r.rank)) && Number(r.rank)>0)
+    if(ranked.length) competitorIdeas.push({term:item.term,competitors:ranked.length,
+      bestRank:Math.min(...ranked.map(r=>Number(r.rank))),volume:Math.max(...ranked.map(r=>r.estimatedMonthlySearches??0)),evidence:ranked})
+  }
+  competitorIdeas.sort((a,b)=>b.competitors-a.competitors || a.bestRank-b.bestRank || b.volume-a.volume || a.term.localeCompare(b.term))
   const candidates=[...terms.values()].map(item=>({...item,spend:dollars(item.spend),sources:[...item.sources],asins:[...item.asins],
     cpa:item.orders ? dollars(item.spend/item.orders) : null,
     eligible:kit(item.term) && item.term.split(' ').every(w=>allowedWord.test(w)) &&
@@ -185,6 +200,43 @@ export function keywordResearch(root, config, api, owned, today) {
       item.term!==pilot.keyword && item.term!==owned.activeKeyword && !(owned.retiredKeywords??[]).some(k=>k.term===item.term)
   })).sort((a,b)=>Number(b.eligible)-Number(a.eligible) || (b.pilotMatureOrders??0)-(a.pilotMatureOrders??0) ||
     (b.history?.product?.orders??0)-(a.history?.product?.orders??0) || b.orders-a.orders || b.asins.length-a.asins.length || a.term.localeCompare(b.term))
-  return {asOf:today,sku:pilot.sku,campaignId:owned.ids.campaignId,candidates,negativeExact,issues,productHistory,
+  return {asOf:today,sku:pilot.sku,campaignId:owned.ids.campaignId,candidates,competitorIdeas,negativeExact,issues,productHistory,
     next:candidates.find(r=>r.eligible)?.term ?? null}
+}
+
+export function planSearchPromotion(p, pilot, owned, today, maturityDays, offerReady) {
+  const hold=status=>({status,candidates:[]})
+  const search=p.searchComparison, goal=p.decision?.targetCPA
+  const cutoff=new Date(Date.parse(today)-maturityDays*86400000).toISOString().slice(0,10)
+  if (!Array.isArray(search?.rows) || !p.keywords?.reconciled || search.profile!==owned.profile ||
+      search.campaignId!==owned.ids.campaignId || search.sku!==pilot.sku || search.from!==owned.startDate ||
+      search.through!==p.through || search.matureThrough!==cutoff) return hold('Waiting for matching shopper-search and target reports.')
+  if (cutoff<search.from) return hold('Waiting for the first mature shopper-search date.')
+  const totals=search.rows.reduce((sum,row)=>({clicks:sum.clicks+row.clicks,spend:sum.spend+row.spend,
+    matureSpend:sum.matureSpend+row.matureSpend,orders:sum.orders+(row.matureOrders??0)}),{clicks:0,spend:0,matureSpend:0,orders:0})
+  if (totals.clicks!==p.clicks || totals.orders!==p.promotedOrders || !Number.isFinite(p.matureSpend) ||
+      !(Math.abs(totals.spend-p.spend)<0.02 && Math.abs(totals.matureSpend-p.matureSpend)<0.02))
+    return hold('Waiting for shopper-search spend, clicks and mature purchases to reconcile.')
+  if (p.decision?.verifiedRoom==null || !(goal>0) || !Number.isFinite(p.spend)) return hold('Waiting for verified SKU advertising room and spend.')
+  const known=new Set([...(pilot.testKeywords??[]),...(owned.negativeTerms??[]),...Object.keys(owned.keywordBook??{})].map(normal))
+  const candidates=[]
+  for(const row of search.rows){
+    const term=normal(row.term)
+    if(term!==row.term || known.has(term) || !safe(term) || !kit(term) || !term.split(' ').every(word=>allowedWord.test(word)) ||
+        !Number.isSafeInteger(row.matureClicks) || row.matureClicks<10 || !Number.isSafeInteger(row.matureOrders) ||
+        row.matureOrders<3 || row.matureOrders>row.matureClicks || !Number.isFinite(row.matureSpend) || row.matureSpend<=0 ||
+        row.otherSpend!==0 || row.matureSpend>goal*row.matureOrders) continue
+    const bid=Math.floor(100*Math.min(pilot.newKeywordBidUSD,pilot.openingBidUSD,goal*row.matureOrders/row.matureClicks))/100
+    if(bid>=0.02) candidates.push({term,bid,spendLimit:Math.min(goal,pilot.dailyBudgetUSD),orders:row.matureOrders,
+      clicks:row.matureClicks,spend:dollars(row.matureSpend),cpa:dollars(row.matureSpend/row.matureOrders)})
+  }
+  candidates.sort((a,b)=>b.orders-a.orders || a.cpa-b.cpa || a.term.localeCompare(b.term))
+  const end=new Date(Date.parse(owned.startDate)+6*86400000).toISOString().slice(0,10)
+  if(!candidates.length) return hold('No new kit search meets the mature purchase, cost and overlap rules.')
+  if (!offerReady) return {status:'Qualified search held for fresh stock and an active offer.',candidates}
+  const eligible=pilot.searchPromotionEnabled===true && !owned.searchPromotion && today<end &&
+    search.through===new Date(Date.parse(today)-86400000).toISOString().slice(0,10) &&
+    p.spend>=0 && p.spend+pilot.dailyBudgetUSD<=pilot.reviewSpendUSD
+  return {status:eligible?'Ready for one exact test inside the pilot.':'Qualified for review outside the available test window or spend allocation.',
+    candidates,ready:eligible}
 }

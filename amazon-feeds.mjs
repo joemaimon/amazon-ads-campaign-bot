@@ -225,7 +225,7 @@ export function compareShopperSearches(rows, ids, matureThrough) {
     if (String(row.adGroupId) !== ids.adGroupId) throw new Error('Unexpected pilot ad group in search report')
     const term = row.searchTerm.trim().toLowerCase()
     if (!terms.has(term)) terms.set(term, { term, clicks: 0, spend: 0, promotedOrders: 0, matureClicks: 0,
-      matureOrders: 0, otherSpend: 0, otherCampaigns: new Set(), days: new Set() })
+      matureOrders: 0, matureSpend: 0, otherSpend: 0, otherCampaigns: new Set(), days: new Set() })
     const match = terms.get(term)
     match.clicks += row.clicks
     match.spend += row.cost
@@ -233,6 +233,7 @@ export function compareShopperSearches(rows, ids, matureThrough) {
     match.days.add(row.date)
     if (row.date <= matureThrough) {
       match.matureClicks += row.clicks
+      match.matureSpend += row.cost
       match.matureOrders += row.purchasesSameSku7d
     }
   }
